@@ -4,10 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, 'bills.db');
-const PORT = process.env.PORT || 5001;
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'bills.db');
+const PORT = Number(process.env.PORT) || 5001;
+const HOST = process.env.HOST || '0.0.0.0';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
 const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS bills (
@@ -30,9 +33,9 @@ db.exec(`
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': CORS_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
   });
   res.end(JSON.stringify(payload));
 }
@@ -333,6 +336,32 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // GET / or /health (Service health check)
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/api/health')) {
+      const totalBills = db.prepare('SELECT COUNT(*) AS count FROM bills').get().count;
+      sendJson(res, 200, {
+        success: true,
+        service: 'invoice-generator-backend',
+        status: 'ok',
+        totalBills,
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+
+    // GET /api/bills/:id
+    const getOneMatch = pathname.match(/^\/api\/bills\/(\d+)$/);
+    if (req.method === 'GET' && getOneMatch) {
+      const id = Number(getOneMatch[1]);
+      const row = db.prepare(`SELECT * FROM bills WHERE id = ?`).get(id);
+      if (!row) {
+        sendJson(res, 404, { success: false, message: 'Bill not found' });
+        return;
+      }
+      sendJson(res, 200, { success: true, data: formatRow(row) });
+      return;
+    }
+
     // DELETE /api/bills/:id
     const delMatch = pathname.match(/^\/api\/bills\/(\d+)$/);
     if (req.method === 'DELETE' && delMatch) {
@@ -349,6 +378,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`SQLite Bill Server listening on http://127.0.0.1:${PORT} (DB: ${DB_PATH})`);
+server.listen(PORT, HOST, () => {
+  console.log(`SQLite Bill Server listening on http://${HOST}:${PORT} (DB: ${DB_PATH})`);
 });
+
+function shutdown(signal) {
+  console.log(`Received ${signal}, shutting down...`);
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
