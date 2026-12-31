@@ -5,14 +5,23 @@ import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'bills.db');
+try {
+  process.loadEnvFile?.(path.join(__dirname, '.env'));
+} catch {
+  // .env file is optional (hosting platforms inject env vars directly)
+}
+
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(__dirname, process.env.DB_PATH)
+  : path.join(__dirname, 'bills.db');
 const PORT = Number(process.env.PORT) || 5001;
 const HOST = process.env.HOST || '0.0.0.0';
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 120;
 const TRANSLATE_RATE_LIMIT_MAX = Number(process.env.TRANSLATE_RATE_LIMIT_MAX) || 30;
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 2 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 15_000;
 
 const ALLOWED_ORIGINS =
   CORS_ORIGIN === '*'
@@ -308,8 +317,8 @@ async function translateBatch(texts, targetLang) {
 }
 
 const server = http.createServer(async (req, res) => {
-  req.setTimeout(15000);
-  res.setTimeout(15000);
+  req.setTimeout(REQUEST_TIMEOUT_MS);
+  res.setTimeout(REQUEST_TIMEOUT_MS);
 
   if (req.method === 'OPTIONS') {
     sendJson(res, 204, {}, req);
