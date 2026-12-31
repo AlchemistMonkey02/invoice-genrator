@@ -2,6 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,6 +25,10 @@ const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 120;
 const TRANSLATE_RATE_LIMIT_MAX = Number(process.env.TRANSLATE_RATE_LIMIT_MAX) || 30;
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 15_000;
+const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS) || 7;
+const ALLOW_REGISTRATION = String(process.env.ALLOW_REGISTRATION ?? 'true').toLowerCase() !== 'false';
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 
 const ALLOWED_ORIGINS =
   CORS_ORIGIN === '*'
@@ -97,7 +102,101 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_bills_party_name ON bills(party_name);
   CREATE INDEX IF NOT EXISTS idx_bills_business_name ON bills(business_name);
   CREATE INDEX IF NOT EXISTS idx_bills_bill_date ON bills(bill_date);
+
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT DEFAULT 'staff',
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 `);
+
+function hashPassword(password) {
+  const salt = randomBytes(16).toString('hex');
+  const hash = scryptSync(String(password), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, origHash] = String(stored || '').split(':');
+  if (!salt || !origHash) return false;
+  const derived = scryptSync(String(password), salt, 64);
+  const origBuf = Buffer.from(origHash, 'hex');
+  if (derived.length !== origBuf.length) return false;
+  return timingSafeEqual(derived, origBuf);
+}
+
+function seedDefaultAdmin() {
+  const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+  if (count === 0) {
+    db.prepare(
+      'INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)'
+    ).run(ADMIN_USERNAME.toLowerCase(), 'Administrator', hashPassword(ADMIN_PASSWORD), 'admin');
+  }
+}
+seedDefaultAdmin();
+
+// Clean up expired sessions periodically
+setInterval(() => {
+  try {
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+  } catch {
+    // ignore
+  }
+}, 300_000).unref();
+
+function formatUser(u) {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.display_name,
+    role: u.role,
+    createdAt: u.created_at
+  };
+}
+
+function createSession(userId) {
+  const token = randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000;
+  db.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run(
+    token,
+    userId,
+    expiresAt
+  );
+  return { token, expiresAt };
+}
+
+function authenticateRequest(req) {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token) return null;
+  const row = db
+    .prepare(
+      `SELECT u.id, u.username, u.display_name, u.role, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?`
+    )
+    .get(token);
+  if (!row) return null;
+  if (row.expires_at <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  return { token, user: formatUser(row) };
+}
 
 function sendJson(res, statusCode, payload, req, extraHeaders = {}) {
   const json = statusCode === 204 ? '' : JSON.stringify(payload);
@@ -354,6 +453,145 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // Public health check
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/api/health')) {
+      const totalBills = db.prepare('SELECT COUNT(*) AS count FROM bills').get().count;
+      sendJson(
+        res,
+        200,
+        {
+          success: true,
+          service: 'invoice-generator-backend',
+          status: 'ok',
+          totalBills,
+          allowRegistration: ALLOW_REGISTRATION,
+          timestamp: new Date().toISOString()
+        },
+        req
+      );
+      return;
+    }
+
+    // POST /api/auth/login (multiple concurrent logins allowed)
+    if (req.method === 'POST' && pathname === '/api/auth/login') {
+      const body = await readBody(req);
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (!username || !password) {
+        sendJson(res, 400, { success: false, message: 'Username and password are required' }, req);
+        return;
+      }
+      const userRow = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+      if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+        sendJson(res, 401, { success: false, message: 'Invalid username or password' }, req);
+        return;
+      }
+      const session = createSession(userRow.id);
+      sendJson(
+        res,
+        200,
+        {
+          success: true,
+          token: session.token,
+          expiresAt: session.expiresAt,
+          user: formatUser(userRow)
+        },
+        req
+      );
+      return;
+    }
+
+    // POST /api/auth/register
+    if (req.method === 'POST' && pathname === '/api/auth/register') {
+      const caller = authenticateRequest(req);
+      if (!ALLOW_REGISTRATION && caller?.user?.role !== 'admin') {
+        sendJson(res, 403, { success: false, message: 'Public registration is disabled' }, req);
+        return;
+      }
+      const body = await readBody(req);
+      const username = String(body.username || '').trim().toLowerCase();
+      const displayName = String(body.displayName || username).trim();
+      const password = String(body.password || '');
+      if (username.length < 3 || !/^[a-z0-9_.-]+$/.test(username)) {
+        sendJson(
+          res,
+          400,
+          { success: false, message: 'Username must be at least 3 chars (letters, numbers, _ . -)' },
+          req
+        );
+        return;
+      }
+      if (password.length < 4) {
+        sendJson(res, 400, { success: false, message: 'Password must be at least 4 characters' }, req);
+        return;
+      }
+      const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+      if (existing) {
+        sendJson(res, 409, { success: false, message: 'Username already exists' }, req);
+        return;
+      }
+      const role = caller?.user?.role === 'admin' && body.role === 'admin' ? 'admin' : 'staff';
+      const info = db
+        .prepare('INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run(username, displayName, hashPassword(password), role);
+      const created = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+      const session = createSession(created.id);
+      sendJson(
+        res,
+        201,
+        {
+          success: true,
+          token: session.token,
+          expiresAt: session.expiresAt,
+          user: formatUser(created)
+        },
+        req
+      );
+      return;
+    }
+
+    // GET /api/auth/me
+    if (req.method === 'GET' && pathname === '/api/auth/me') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { success: false, message: 'Unauthorized' }, req);
+        return;
+      }
+      sendJson(res, 200, { success: true, user: auth.user }, req);
+      return;
+    }
+
+    // POST /api/auth/logout (only revokes current session token; other logins remain active)
+    if (req.method === 'POST' && pathname === '/api/auth/logout') {
+      const auth = authenticateRequest(req);
+      if (auth) {
+        db.prepare('DELETE FROM sessions WHERE token = ?').run(auth.token);
+      }
+      sendJson(res, 200, { success: true }, req);
+      return;
+    }
+
+    // GET /api/auth/users
+    if (req.method === 'GET' && pathname === '/api/auth/users') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { success: false, message: 'Unauthorized' }, req);
+        return;
+      }
+      const users = db.prepare('SELECT * FROM users ORDER BY id ASC').all().map(formatUser);
+      sendJson(res, 200, { success: true, data: users }, req);
+      return;
+    }
+
+    // Require authentication for all /api/bills* and /api/translate endpoints
+    if (pathname.startsWith('/api/bills') || pathname === '/api/translate') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { success: false, message: 'Authentication required. Please log in.' }, req);
+        return;
+      }
+    }
+
     // POST /api/translate (supports single `text` or batch `texts`)
     if (req.method === 'POST' && pathname === '/api/translate') {
       const body = await readBody(req);
@@ -469,19 +707,6 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, { success: true, data: formatRow(updated) });
-      return;
-    }
-
-    // GET / or /health (Service health check)
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/health' || pathname === '/api/health')) {
-      const totalBills = db.prepare('SELECT COUNT(*) AS count FROM bills').get().count;
-      sendJson(res, 200, {
-        success: true,
-        service: 'invoice-generator-backend',
-        status: 'ok',
-        totalBills,
-        timestamp: new Date().toISOString()
-      });
       return;
     }
 
