@@ -1,0 +1,354 @@
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DB_PATH = path.join(__dirname, 'bills.db');
+const PORT = process.env.PORT || 5001;
+
+const db = new DatabaseSync(DB_PATH);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS bills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_no TEXT,
+    bill_date TEXT,
+    party_name TEXT,
+    business_name TEXT,
+    grand_total_rs INTEGER DEFAULT 0,
+    grand_total_p TEXT DEFAULT '00',
+    paper_tint TEXT DEFAULT 'pink',
+    ink_style TEXT DEFAULT 'printed',
+    bill_lang TEXT DEFAULT 'en',
+    bill_json TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+  );
+`);
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type'
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 5 * 1024 * 1024) {
+        reject(new Error('Payload too large'));
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function formatRow(row) {
+  return {
+    id: row.id,
+    billNo: row.bill_no,
+    billDate: row.bill_date,
+    partyName: row.party_name,
+    businessName: row.business_name,
+    grandTotalRs: row.grand_total_rs,
+    grandTotalP: row.grand_total_p,
+    paperTint: row.paper_tint,
+    inkStyle: row.ink_style,
+    billLang: row.bill_lang,
+    data: JSON.parse(row.bill_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+const translationCache = new Map();
+
+function needsTranslation(text, targetLang) {
+  if (!text || !text.trim()) return false;
+  if (targetLang === 'en') {
+    return /[^\x00-\x7F]/.test(text);
+  }
+  if (targetLang === 'hi') {
+    return /[a-zA-Z]/.test(text);
+  }
+  return true;
+}
+
+function detectSourceLang(text, targetLang) {
+  if (targetLang === 'en' && /[\u0900-\u097F]/.test(text)) return 'hi';
+  if (targetLang === 'hi' && /[a-zA-Z]/.test(text) && !/[\u0900-\u097F]/.test(text)) return 'en';
+  return 'auto';
+}
+
+async function translateSingleChunk(text, targetLang, sourceLang = 'auto') {
+  const sl = sourceLang || detectSourceLang(text, targetLang);
+  const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sl}&tl=${targetLang}&dt=t&q=${encodeURIComponent(
+    text
+  )}`;
+  try {
+    const gRes = await fetch(gUrl);
+    if (gRes.ok) {
+      const gData = await gRes.json();
+      if (Array.isArray(gData?.[0])) {
+        const out = gData[0].map((seg) => seg[0] || '').join('');
+        if (out && out.trim() !== text.trim()) return out;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  try {
+    const src = sl === 'auto' ? (targetLang === 'hi' ? 'en' : 'hi') : sl;
+    const mUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
+      text
+    )}&langpair=${src}|${targetLang}`;
+    const mRes = await fetch(mUrl);
+    if (mRes.ok) {
+      const mData = await mRes.json();
+      if (mData?.responseData?.translatedText) {
+        return mData.responseData.translatedText;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return text;
+}
+
+async function translateBatch(texts, targetLang) {
+  const results = new Array(texts.length);
+  const uncachedByLang = new Map();
+
+  for (let i = 0; i < texts.length; i++) {
+    const t = String(texts[i] || '');
+    const key = `${targetLang}::${t}`;
+    if (!t.trim() || !needsTranslation(t, targetLang)) {
+      results[i] = t;
+    } else if (translationCache.has(key)) {
+      results[i] = translationCache.get(key);
+    } else {
+      const sl = detectSourceLang(t, targetLang);
+      if (!uncachedByLang.has(sl)) uncachedByLang.set(sl, []);
+      uncachedByLang.get(sl).push(i);
+    }
+  }
+
+  if (uncachedByLang.size === 0) return results;
+
+  const DELIM = '\n[[[BILL_SEP]]]\n';
+
+  for (const [sl, indices] of uncachedByLang.entries()) {
+    let chunkIndices = [];
+    let chunkLen = 0;
+
+    const flushChunk = async () => {
+      if (chunkIndices.length === 0) return;
+      const joined = chunkIndices.map((idx) => String(texts[idx])).join(DELIM);
+      const translatedJoined = await translateSingleChunk(joined, targetLang, sl);
+      const parts = translatedJoined.split(/\n?\[\[\[\s*BILL_SEP\s*\]\]\]\n?/i);
+
+      if (parts.length === chunkIndices.length) {
+        for (let j = 0; j < chunkIndices.length; j++) {
+          const idx = chunkIndices[j];
+          const orig = String(texts[idx]);
+          let val = (parts[j] ?? orig).trim() || orig;
+          if (val === orig && needsTranslation(orig, targetLang)) {
+            val = await translateSingleChunk(orig, targetLang, sl);
+          }
+          results[idx] = val;
+          if (val.trim() !== orig.trim()) {
+            translationCache.set(`${targetLang}::${orig}`, val);
+          }
+        }
+      } else {
+        await Promise.all(
+          chunkIndices.map(async (idx) => {
+            const orig = String(texts[idx]);
+            const val = await translateSingleChunk(orig, targetLang, sl);
+            results[idx] = val;
+            if (val.trim() !== orig.trim()) {
+              translationCache.set(`${targetLang}::${orig}`, val);
+            }
+          })
+        );
+      }
+      chunkIndices = [];
+      chunkLen = 0;
+    };
+
+    for (const idx of indices) {
+      const str = String(texts[idx]);
+      if (chunkLen + str.length > 1500 && chunkIndices.length > 0) {
+        await flushChunk();
+      }
+      chunkIndices.push(idx);
+      chunkLen += str.length + DELIM.length;
+    }
+    await flushChunk();
+  }
+
+  return results;
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    sendJson(res, 204, {});
+    return;
+  }
+
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname;
+
+  try {
+    // POST /api/translate (supports single `text` or batch `texts`)
+    if (req.method === 'POST' && pathname === '/api/translate') {
+      const body = await readBody(req);
+      const targetLang = body.targetLang === 'hi' ? 'hi' : 'en';
+
+      if (Array.isArray(body.texts)) {
+        const translatedList = await translateBatch(body.texts, targetLang);
+        sendJson(res, 200, { success: true, translatedList });
+        return;
+      }
+
+      const text = String(body.text || '');
+      if (!text.trim()) {
+        sendJson(res, 200, { success: true, translated: text });
+        return;
+      }
+      const [translated] = await translateBatch([text], targetLang);
+      sendJson(res, 200, { success: true, translated });
+      return;
+    }
+
+    // GET /api/bills?q=
+    if (req.method === 'GET' && pathname === '/api/bills') {
+      const q = (url.searchParams.get('q') || '').trim();
+      let rows;
+      if (q) {
+        const like = `%${q}%`;
+        rows = db
+          .prepare(
+            `SELECT * FROM bills
+             WHERE bill_no LIKE ? OR party_name LIKE ? OR bill_date LIKE ? OR business_name LIKE ?
+             ORDER BY id DESC`
+          )
+          .all(like, like, like, like);
+      } else {
+        rows = db.prepare(`SELECT * FROM bills ORDER BY id DESC`).all();
+      }
+      sendJson(res, 200, { success: true, data: rows.map(formatRow) });
+      return;
+    }
+
+    // POST /api/bills
+    if (req.method === 'POST' && pathname === '/api/bills') {
+      const body = await readBody(req);
+      const data = body.data || {};
+      const stmt = db.prepare(`
+        INSERT INTO bills (
+          bill_no, bill_date, party_name, business_name,
+          grand_total_rs, grand_total_p, paper_tint, ink_style, bill_lang, bill_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      const result = stmt.run(
+        String(data.billNo || ''),
+        String(data.date || ''),
+        String(data.partyName || ''),
+        String(data.businessName || ''),
+        Number(body.grandTotalRs || 0),
+        String(body.grandTotalP || '00'),
+        String(body.paperTint || 'pink'),
+        String(body.inkStyle || 'printed'),
+        String(body.billLang || 'en'),
+        JSON.stringify(data)
+      );
+
+      const saved = db
+        .prepare(`SELECT * FROM bills WHERE id = ?`)
+        .get(result.lastInsertRowid);
+      sendJson(res, 201, { success: true, data: formatRow(saved) });
+      return;
+    }
+
+    // PUT /api/bills/:id
+    const putMatch = pathname.match(/^\/api\/bills\/(\d+)$/);
+    if (req.method === 'PUT' && putMatch) {
+      const id = Number(putMatch[1]);
+      const body = await readBody(req);
+      const data = body.data || {};
+
+      const stmt = db.prepare(`
+        UPDATE bills SET
+          bill_no = ?,
+          bill_date = ?,
+          party_name = ?,
+          business_name = ?,
+          grand_total_rs = ?,
+          grand_total_p = ?,
+          paper_tint = ?,
+          ink_style = ?,
+          bill_lang = ?,
+          bill_json = ?,
+          updated_at = datetime('now', 'localtime')
+        WHERE id = ?
+      `);
+
+      stmt.run(
+        String(data.billNo || ''),
+        String(data.date || ''),
+        String(data.partyName || ''),
+        String(data.businessName || ''),
+        Number(body.grandTotalRs || 0),
+        String(body.grandTotalP || '00'),
+        String(body.paperTint || 'pink'),
+        String(body.inkStyle || 'printed'),
+        String(body.billLang || 'en'),
+        JSON.stringify(data),
+        id
+      );
+
+      const updated = db.prepare(`SELECT * FROM bills WHERE id = ?`).get(id);
+      if (!updated) {
+        sendJson(res, 404, { success: false, message: 'Bill not found' });
+        return;
+      }
+      sendJson(res, 200, { success: true, data: formatRow(updated) });
+      return;
+    }
+
+    // DELETE /api/bills/:id
+    const delMatch = pathname.match(/^\/api\/bills\/(\d+)$/);
+    if (req.method === 'DELETE' && delMatch) {
+      const id = Number(delMatch[1]);
+      db.prepare(`DELETE FROM bills WHERE id = ?`).run(id);
+      sendJson(res, 200, { success: true });
+      return;
+    }
+
+    sendJson(res, 404, { success: false, message: 'Not found' });
+  } catch (err) {
+    console.error('SQLite server error:', err);
+    sendJson(res, 500, { success: false, message: err.message });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`SQLite Bill Server listening on http://127.0.0.1:${PORT} (DB: ${DB_PATH})`);
+});
