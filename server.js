@@ -11,6 +11,8 @@ try {
   // .env file is optional (hosting platforms inject env vars directly)
 }
 
+const NODE_ENV = process.env.NODE_ENV || 'production';
+const IS_PROD = NODE_ENV === 'production';
 const DB_PATH = process.env.DB_PATH
   ? path.resolve(__dirname, process.env.DB_PATH)
   : path.join(__dirname, 'bills.db');
@@ -113,6 +115,10 @@ function sendJson(res, statusCode, payload, req, extraHeaders = {}) {
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     ...extraHeaders
   };
+
+  if (req.headers['x-forwarded-proto'] === 'https') {
+    headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+  }
 
   if (ALLOWED_ORIGINS) {
     headers['Vary'] = 'Origin';
@@ -508,7 +514,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     console.error('SQLite server error:', err);
-    sendJson(res, 500, { success: false, message: err.message }, req);
+    sendJson(
+      res,
+      500,
+      { success: false, message: IS_PROD ? 'Internal server error' : err.message },
+      req
+    );
   }
 });
 
