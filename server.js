@@ -512,11 +512,11 @@ const server = http.createServer(async (req, res) => {
       const username = String(body.username || '').trim().toLowerCase();
       const displayName = String(body.displayName || username).trim();
       const password = String(body.password || '');
-      if (username.length < 3 || !/^[a-z0-9_.-]+$/.test(username)) {
+      if (username.length < 3 || !/^[a-z0-9_@.-]+$/.test(username)) {
         sendJson(
           res,
           400,
-          { success: false, message: 'Username must be at least 3 chars (letters, numbers, _ . -)' },
+          { success: false, message: 'Username/Email must be at least 3 chars (letters, numbers, @ _ . -)' },
           req
         );
         return;
