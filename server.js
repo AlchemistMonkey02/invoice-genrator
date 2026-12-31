@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -28,16 +29,35 @@ db.exec(`
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at TEXT DEFAULT (datetime('now', 'localtime'))
   );
+  CREATE INDEX IF NOT EXISTS idx_bills_bill_no ON bills(bill_no);
+  CREATE INDEX IF NOT EXISTS idx_bills_party_name ON bills(party_name);
+  CREATE INDEX IF NOT EXISTS idx_bills_business_name ON bills(business_name);
+  CREATE INDEX IF NOT EXISTS idx_bills_bill_date ON bills(bill_date);
 `);
 
-function sendJson(res, statusCode, payload) {
-  res.writeHead(statusCode, {
+function sendJson(res, statusCode, payload, req) {
+  const json = JSON.stringify(payload);
+  const acceptEnc = String(req?.headers?.['accept-encoding'] || '');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': CORS_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization'
-  });
-  res.end(JSON.stringify(payload));
+  };
+
+  if (acceptEnc.includes('gzip') && json.length > 1024) {
+    const gz = gzipSync(json);
+    headers['Content-Encoding'] = 'gzip';
+    headers['Vary'] = 'Accept-Encoding';
+    res.writeHead(statusCode, headers);
+    res.end(gz);
+    return;
+  }
+
+  res.writeHead(statusCode, headers);
+  res.end(json);
 }
 
 function readBody(req) {
@@ -255,7 +275,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         rows = db.prepare(`SELECT * FROM bills ORDER BY id DESC`).all();
       }
-      sendJson(res, 200, { success: true, data: rows.map(formatRow) });
+      sendJson(res, 200, { success: true, data: rows.map(formatRow) }, req);
       return;
     }
 
@@ -377,6 +397,9 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 500, { success: false, message: err.message });
   }
 });
+
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server.listen(PORT, HOST, () => {
   console.log(`SQLite Bill Server listening on http://${HOST}:${PORT} (DB: ${DB_PATH})`);
