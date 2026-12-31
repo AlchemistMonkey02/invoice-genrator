@@ -116,7 +116,7 @@ function sendJson(res, statusCode, payload, req, extraHeaders = {}) {
     ...extraHeaders
   };
 
-  if (req.headers['x-forwarded-proto'] === 'https') {
+  if (req?.headers?.['x-forwarded-proto'] === 'https') {
     headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
   }
 
