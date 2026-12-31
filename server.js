@@ -9,6 +9,59 @@ const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'bills.db');
 const PORT = Number(process.env.PORT) || 5001;
 const HOST = process.env.HOST || '0.0.0.0';
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 120;
+const TRANSLATE_RATE_LIMIT_MAX = Number(process.env.TRANSLATE_RATE_LIMIT_MAX) || 30;
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+const ALLOWED_ORIGINS =
+  CORS_ORIGIN === '*'
+    ? null
+    : CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+
+function resolveCorsOrigin(req) {
+  if (!ALLOWED_ORIGINS) return '*';
+  const reqOrigin = req?.headers?.origin;
+  if (reqOrigin && ALLOWED_ORIGINS.includes(reqOrigin)) {
+    return reqOrigin;
+  }
+  return ALLOWED_ORIGINS[0] || '*';
+}
+
+const rateBuckets = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets.entries()) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key);
+  }
+}, 60_000).unref();
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(req, pathname) {
+  const isTranslate = pathname === '/api/translate';
+  const limit = isTranslate ? TRANSLATE_RATE_LIMIT_MAX : RATE_LIMIT_MAX;
+  const key = `${getClientIp(req)}::${isTranslate ? 'translate' : 'api'}`;
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return {
+    allowed: bucket.count <= limit,
+    limit,
+    remaining: Math.max(0, limit - bucket.count),
+    resetAt: bucket.resetAt
+  };
+}
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
@@ -35,22 +88,37 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_bills_bill_date ON bills(bill_date);
 `);
 
-function sendJson(res, statusCode, payload, req) {
-  const json = JSON.stringify(payload);
+function sendJson(res, statusCode, payload, req, extraHeaders = {}) {
+  const json = statusCode === 204 ? '' : JSON.stringify(payload);
   const acceptEnc = String(req?.headers?.['accept-encoding'] || '');
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
-    'Access-Control-Allow-Origin': CORS_ORIGIN,
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Access-Control-Allow-Origin': resolveCorsOrigin(req),
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    ...extraHeaders
   };
+
+  if (ALLOWED_ORIGINS) {
+    headers['Vary'] = 'Origin';
+  }
+
+  if (statusCode === 204) {
+    res.writeHead(204, headers);
+    res.end();
+    return;
+  }
 
   if (acceptEnc.includes('gzip') && json.length > 1024) {
     const gz = gzipSync(json);
     headers['Content-Encoding'] = 'gzip';
-    headers['Vary'] = 'Accept-Encoding';
+    headers['Vary'] = headers['Vary'] ? `${headers['Vary']}, Accept-Encoding` : 'Accept-Encoding';
     res.writeHead(statusCode, headers);
     res.end(gz);
     return;
@@ -60,20 +128,31 @@ function sendJson(res, statusCode, payload, req) {
   res.end(json);
 }
 
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
+    let size = 0;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 5 * 1024 * 1024) {
-        reject(new Error('Payload too large'));
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new HttpError(413, 'Payload too large'));
+        req.destroy();
+        return;
       }
+      raw += chunk;
     });
     req.on('end', () => {
       try {
         resolve(raw ? JSON.parse(raw) : {});
-      } catch (err) {
-        reject(err);
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON payload'));
       }
     });
     req.on('error', reject);
@@ -229,13 +308,35 @@ async function translateBatch(texts, targetLang) {
 }
 
 const server = http.createServer(async (req, res) => {
+  req.setTimeout(15000);
+  res.setTimeout(15000);
+
   if (req.method === 'OPTIONS') {
-    sendJson(res, 204, {});
+    sendJson(res, 204, {}, req);
     return;
   }
 
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
+
+  const rl = checkRateLimit(req, pathname);
+  const rlHeaders = {
+    'X-RateLimit-Limit': String(rl.limit),
+    'X-RateLimit-Remaining': String(rl.remaining),
+    'X-RateLimit-Reset': String(Math.ceil(rl.resetAt / 1000))
+  };
+
+  if (!rl.allowed) {
+    const retryAfter = Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000));
+    sendJson(
+      res,
+      429,
+      { success: false, message: 'Too many requests, please try again later.' },
+      req,
+      { ...rlHeaders, 'Retry-After': String(retryAfter) }
+    );
+    return;
+  }
 
   try {
     // POST /api/translate (supports single `text` or batch `texts`)
@@ -393,8 +494,12 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { success: false, message: 'Not found' });
   } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.statusCode, { success: false, message: err.message }, req);
+      return;
+    }
     console.error('SQLite server error:', err);
-    sendJson(res, 500, { success: false, message: err.message });
+    sendJson(res, 500, { success: false, message: err.message }, req);
   }
 });
 
